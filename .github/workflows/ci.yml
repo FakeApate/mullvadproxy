@@ -62,7 +62,7 @@ jobs:
       - name: build
         run: go build ./...
 
-      - uses: codecov/codecov-action@v6
+      - uses: codecov/codecov-action@v7
         with:
           files: coverage.out
         env:
