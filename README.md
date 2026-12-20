@@ -20,8 +20,11 @@ defer cancel()
 cfg := mullvadproxy.DefaultMullvadConfig()
 
 connected, err := mullvadproxy.IsConnected(ctx)
-if err != nil || !connected {
-    panic(err)
+if err != nil {
+    log.Fatal(err)
+}
+if !connected {
+    log.Fatal("not connected to Mullvad")
 }
 
 errs := mullvadproxy.StartUpdater(ctx, cfg)
@@ -39,5 +42,10 @@ proxies, err := mullvadproxy.SelectProxies(cfg, proxyCount, relayFilter)
 
 ## Development
 
-Just don't forget to run `go generate` before testing.
+Run `go generate` after changing a JSON schema. It requires `go-jsonschema`:
+
+```sh
+go install github.com/atombender/go-jsonschema@v0.24.1
+go generate ./...
+```
 

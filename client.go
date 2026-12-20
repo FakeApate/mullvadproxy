@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -31,11 +32,14 @@ import (
 // Exposed as a variable so tests can point it at an httptest server.
 var AmIConnectedURL = "https://am.i.mullvad.net/json"
 
-// StartUpdater runs an initial relay list update, then refreshes on
-// cfg.UpdateInterval until ctx is canceled. Errors from every update
-// attempt (initial and scheduled) are sent on the returned channel;
-// the channel is closed when ctx is done. Consumers that do not want
-// errors can drain or ignore the channel — the buffer is small, so
+// StartUpdater runs an initial relay list update before returning, then
+// refreshes in the background on cfg.UpdateInterval until ctx is canceled.
+// Once it returns, [SelectProxies] is usable unless neither the API nor the
+// on-disk cache provided a list. Cancel ctx to abort a slow initial update.
+//
+// Errors from every update attempt (initial and scheduled) are sent on the
+// returned channel; the channel is closed when ctx is done. Consumers that do
+// not want errors can drain or ignore the channel. The buffer is small, so
 // persistent backpressure drops errors rather than blocking updates.
 //
 // The caller must set cfg.UpdateInterval to a positive duration; if it
@@ -49,18 +53,18 @@ func StartUpdater(ctx context.Context, cfg MullvadConfig) <-chan error {
 		close(errs)
 		return errs
 	}
+	send := func(err error) {
+		if err == nil {
+			return
+		}
+		select {
+		case errs <- err:
+		default:
+		}
+	}
+	send(update(ctx, cfg))
 	go func() {
 		defer close(errs)
-		send := func(err error) {
-			if err == nil {
-				return
-			}
-			select {
-			case errs <- err:
-			default:
-			}
-		}
-		send(update(ctx, cfg))
 		ticker := time.NewTicker(cfg.UpdateInterval)
 		defer ticker.Stop()
 		for {
@@ -116,7 +120,8 @@ type RelayFilter struct {
 
 // SelectProxies returns up to limit proxy strings for relays matching filter,
 // formatted as socks5://hostname:<port> for use with colly's proxy switcher.
-// limit <= 0 means no limit. Reports an error if the relay list is not loaded.
+// limit <= 0 means no limit. When more relays match than limit allows, a random
+// sample is returned. Reports an error if the relay list is not loaded.
 func SelectProxies(cfg MullvadConfig, limit int, filter RelayFilter) ([]string, error) {
 	snapshot := Relays.Load()
 	if snapshot == nil {
@@ -144,9 +149,11 @@ func SelectProxies(cfg MullvadConfig, limit int, filter RelayFilter) ([]string, 
 		}
 		hostname := strings.ReplaceAll(relay.Hostname, "-wg-", "-wg-socks5-")
 		results = append(results, "socks5://"+hostname+".relays.mullvad.net:"+port)
-		if limit > 0 && len(results) == limit {
-			break
-		}
+	}
+
+	if limit > 0 && len(results) > limit {
+		rand.Shuffle(len(results), func(i, j int) { results[i], results[j] = results[j], results[i] })
+		results = results[:limit]
 	}
 
 	return results, nil

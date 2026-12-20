@@ -138,6 +138,28 @@ func TestSelectProxies_Limit(t *testing.T) {
 	}
 }
 
+// The API lists relays by country, so a limit must sample all matches rather
+// than always return the head of the list.
+func TestSelectProxies_LimitSamplesAllMatches(t *testing.T) {
+	Relays.Store(makeRelays())
+	t.Cleanup(func() { Relays.Store(nil) })
+
+	seen := map[string]bool{}
+	for range 200 {
+		got, err := SelectProxies(DefaultMullvadConfig(), 1, RelayFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("want 1 proxy, got %v", got)
+		}
+		seen[got[0]] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("want all 3 usable relays sampled, got %v", seen)
+	}
+}
+
 // Points AmIConnectedURL at an httptest server to exercise the real IsConnected
 // code path end-to-end: HTTP GET, status check, body read, JSON decode, boolean
 // return. Covers the happy path where Mullvad reports the client is connected.
@@ -278,6 +300,30 @@ func TestStartUpdater_RunsAndTicksAndCloses(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("errs channel not closed after ctx cancel")
+	}
+}
+
+// Callers select proxies right after StartUpdater, so the relay list must be
+// loaded by the time it returns.
+func TestStartUpdater_LoadsRelaysBeforeReturning(t *testing.T) {
+	Relays.Store(nil)
+	t.Cleanup(func() { Relays.Store(nil) })
+	srv, _, _ := newServer(t, `"v1"`, "")
+	defer srv.Close()
+	cfg := newTestCfg(t, srv.URL)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	errs := StartUpdater(ctx, cfg)
+	proxies, err := SelectProxies(cfg, 0, RelayFilter{})
+	cancel()
+	for err := range errs {
+		t.Errorf("unexpected update error: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proxies) != 1 {
+		t.Fatalf("want 1 proxy, got %v", proxies)
 	}
 }
 
