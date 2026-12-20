@@ -194,31 +194,90 @@ func TestLoadMeta_MissingFileReturnsZero(t *testing.T) {
 	}
 }
 
-// Corrupt meta file must surface as an error rather than being silently
-// treated as zero — the library leaves that decision to the caller.
-func TestLoadMeta_CorruptFileReturnsError(t *testing.T) {
+// Corrupt meta only costs a refetch, so it must read as zero metadata. An
+// error here would block every later update until the file is deleted.
+func TestLoadMeta_CorruptFileReturnsZero(t *testing.T) {
 	cfg := newTestCfg(t, "http://unused")
 	if err := os.WriteFile(cfg.MetaFile, []byte("not json"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loadMeta(cfg); err == nil {
-		t.Fatal("expected error on corrupt meta")
+	m, err := loadMeta(cfg)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if m != (metadata{}) {
+		t.Fatalf("want zero metadata, got %+v", m)
 	}
 }
 
-// Corrupt meta must propagate from loadMeta through update. Without this,
-// update would silently act on zero metadata and spuriously refetch (or
-// worse, hide disk corruption from the caller).
-func TestUpdate_ReturnsErrorOnCorruptMeta(t *testing.T) {
+// A meta file truncated by a crash must be replaced by the next update.
+func TestUpdate_RecoversFromCorruptMeta(t *testing.T) {
 	Relays.Store(nil)
+	t.Cleanup(func() { Relays.Store(nil) })
 	srv, _, _ := newServer(t, `"v1"`, "")
 	defer srv.Close()
 	cfg := newTestCfg(t, srv.URL)
-	if err := os.WriteFile(cfg.MetaFile, []byte("not json"), 0644); err != nil {
+	if err := os.WriteFile(cfg.MetaFile, []byte("{"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := update(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if Relays.Load() == nil {
+		t.Fatal("relays not loaded")
+	}
+	if m, err := loadMeta(cfg); err != nil || m.ETag != `"v1"` {
+		t.Fatalf("meta not repaired: %+v, %v", m, err)
+	}
+}
+
+// With the API unreachable, a cold start must still serve the cached list
+// and report the network error.
+func TestUpdate_LoadsDiskCacheWhenAPIUnreachable(t *testing.T) {
+	Relays.Store(nil)
+	t.Cleanup(func() { Relays.Store(nil) })
+	srv, _, _ := newServer(t, "", "")
+	srv.Close()
+	cfg := newTestCfg(t, srv.URL)
+	if err := os.WriteFile(cfg.DataFile, []byte(relayJSON), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := update(t.Context(), cfg); err == nil {
-		t.Fatal("expected error on corrupt meta")
+		t.Fatal("expected transport error")
+	}
+	if Relays.Load() == nil {
+		t.Fatal("cached relays not loaded")
+	}
+}
+
+// An invalid 200 body must not touch the cache or be recorded as current,
+// otherwise the next update skips the download and keeps the old list.
+func TestUpdate_RetriesAfterInvalidBody(t *testing.T) {
+	old := makeRelays()
+	Relays.Store(old)
+	t.Cleanup(func() { Relays.Store(nil) })
+	body := "<html>"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"v2"`)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(body))
+		}
+	}))
+	defer srv.Close()
+	cfg := newTestCfg(t, srv.URL)
+
+	if err := update(t.Context(), cfg); err == nil {
+		t.Fatal("expected error on invalid body")
+	}
+	if _, err := os.Stat(cfg.DataFile); !os.IsNotExist(err) {
+		t.Fatalf("data file must not be written, stat: %v", err)
+	}
+	body = relayJSON
+	if err := update(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if Relays.Load() == old {
+		t.Fatal("relays still stale after the API recovered")
 	}
 }
 
